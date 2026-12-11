@@ -1,396 +1,336 @@
+// src/server/server10.js
 const net = require('net');
-const { argv } = require('yargs');
 require('dotenv').config();
 const debug = require('debug')('app:server');
 const debugClients = require('debug')('app:clients');
 const debugMessages = require('debug')('app:messages');
-const debugGroups = require('debug')('app:groups');
 
-const { MESSAGE_TYPES, NOTIFICATION_EVENTS, CLIENT_ACTIONS, GROUP_ACTIONS } = require('../shared/constants');
+const {
+  MESSAGE_TYPES,
+  NOTIFICATION_EVENTS,
+  CRYPTO_ACTIONS,
+  AUTH_ACTIONS,
+  CLIENT_ACTIONS,
+  GROUP_ACTIONS,
+  SERVER_ACTIONS
+} = require('../shared/constants');
 const messageBuilder = require('../shared/messageBuilder');
-const commands = require('../shared/commands');
+const { createECDHKeyPair, deriveAesKey, encryptJson, decryptJson } = require('../shared/cryptoUtils');
+const AuthDB = require('./authDb');
+const GroupManager = require('./groupManager');
 
-// Configuration du serveur
-const HOST = argv.host || process.env.HOST || '127.0.0.1';
-const PORT = argv.port || process.env.PORT || 8080;
-const clients = new Map();
-const groups = new Map();
+const DEFAULT_HOST = process.env.HOST || '127.0.0.1';
+const DEFAULT_PORT = Number(process.env.PORT) || 8080;
 
-function sendToClient(socket, message) {
-    if (socket && !socket.destroyed) {
-        socket.write(JSON.stringify(message) + '\n');
-    }
+function writeLine(socket, payload) {
+  if (socket && !socket.destroyed) {
+    socket.write(JSON.stringify(payload) + '\n');
+  }
 }
 
-function broadcast(msg, excludeId = null) {
-    const data = JSON.stringify(msg) + '\n';
-    clients.forEach((client, id) => {
-        if (id !== excludeId && client.username) {
-            client.socket.write(data);
-        }
-    });
-    debugMessages('Message broadcast: %o', msg);
+function sendSecure(client, payload) {
+  if (!client || !client.socket || client.socket.destroyed) return;
+  if (client.aesKey) {
+    writeLine(client.socket, encryptJson(payload, client.aesKey));
+  } else {
+    writeLine(client.socket, payload);
+  }
 }
 
-function sendPrivateMessage(sender, recipientName, message) {
-    let recipientFound = false;
-    clients.forEach((client) => {
-        if (client.username === recipientName) {
-            sendToClient(client.socket, message);
-            recipientFound = true;
-        }
+async function createSecureChatServer({ dbPath } = {}) {
+  const authDb = new AuthDB(dbPath);
+  await authDb.init();
+
+  const clients = new Map();
+  const groupManager = new GroupManager();
+
+  function getOnlineUsers(excludeId = null) {
+    return Array.from(clients.values())
+      .filter((c) => c.username && c.id !== excludeId)
+      .map((c) => c.username);
+  }
+
+  function findClientByUsername(username) {
+    return Array.from(clients.values()).find((c) => c.username === username);
+  }
+
+  function sendToUsers(usernames, payload) {
+    if (!usernames || !payload) return;
+    usernames.forEach((name) => {
+      const target = findClientByUsername(name);
+      if (target) sendSecure(target, payload);
     });
-    
-    if (!recipientFound) {
-        const notFoundMsg = messageBuilder.createError(`Utilisateur "${recipientName}" non trouvé`);
-        sendToClient(sender.socket, notFoundMsg);
-    }
-}
+  }
 
-function sendClientList(client) {
-    const userList = Array.from(clients.values())
-        .filter(c => c.username)
-        .map(c => c.username);
-    
-    const listMsg = messageBuilder.createUserList(userList);
-    sendToClient(client.socket, listMsg);
-}
-
-function handleCreateGroup(client, message) {
-    const { group, sender } = message;
-    
-    if (!group) {
-        return sendToClient(client.socket, {
-            type: 'error',
-            message: 'Nom de groupe manquant'
-        });
-    }
-
-    if (groups.has(group)) {
-        return sendToClient(client.socket, {
-            type: 'error',
-            message: `Le groupe ${group} existe déjà`
-        });
-    }
-
-    // Créer le groupe
-    groups.set(group, {
-        owner: sender,
-        members: new Set([sender]),
-        banned: new Set(),
-        history: []
+  function broadcast(msg, excludeId = null) {
+    clients.forEach((c, id) => {
+      if (id !== excludeId && c.username) {
+        sendSecure(c, msg);
+      }
     });
+    debugMessages('Broadcast chiffré: %o', msg);
+  }
 
-    // Répondre au client
-    sendToClient(client.socket, {
-        type: 'group',
-        action: GROUP_ACTIONS.CREATE,
-        group: group,
-        message: `Groupe ${group} créé avec succès`
+  function handleGroupAction(client, msg) {
+    const sender = client.username;
+    let result;
+    switch (msg.action) {
+      case GROUP_ACTIONS.CREATE:
+        result = groupManager.createGroup(sender, msg.group);
+        break;
+      case GROUP_ACTIONS.JOIN:
+        result = groupManager.joinGroup(sender, msg.group);
+        break;
+      case GROUP_ACTIONS.BROADCAST:
+        result = groupManager.broadcastGroup(sender, msg.group, msg.msg ?? msg.content);
+        break;
+      case GROUP_ACTIONS.MEMBERS:
+        result = groupManager.listMembers(msg.group);
+        break;
+      case GROUP_ACTIONS.MESSAGES:
+        result = groupManager.listMessages(msg.group);
+        break;
+      case GROUP_ACTIONS.GROUPS:
+        result = groupManager.listGroups();
+        break;
+      case GROUP_ACTIONS.LEAVE:
+        result = groupManager.leaveGroup(sender, msg.group);
+        break;
+      case GROUP_ACTIONS.INVITE:
+        result = groupManager.inviteUser(sender, msg.group, msg.dest);
+        break;
+      case GROUP_ACTIONS.KICK:
+        result = groupManager.kickUser(sender, msg.group, msg.dest, msg.reason);
+        break;
+      case GROUP_ACTIONS.BAN:
+        result = groupManager.banUser(sender, msg.group, msg.dest, msg.reason);
+        break;
+      case GROUP_ACTIONS.UNBAN:
+        result = groupManager.unbanUser(sender, msg.group, msg.dest);
+        break;
+      case GROUP_ACTIONS.STATES:
+        result = groupManager.listStates(msg.group);
+        break;
+      default:
+        return false;
+    }
+
+    if (result.error) {
+      sendSecure(client, messageBuilder.createError(result.error, msg.action));
+      return true;
+    }
+    if (result.notifyTargets && result.notification) sendToUsers(result.notifyTargets, result.notification);
+    if (result.reply) sendSecure(client, result.reply);
+    return true;
+  }
+
+  async function handleAuth(client, msg) {
+    const username = msg.username || msg.sender;
+    const password = msg.password;
+
+    if (findClientByUsername(username)) {
+      sendSecure(client, {
+        type: MESSAGE_TYPES.AUTH,
+        action: SERVER_ACTIONS.AUTH_FAILED,
+        message: `Utilisateur "${username}" déjà connecté`
+      });
+      return;
+    }
+
+    const res =
+      msg.action === AUTH_ACTIONS.REGISTER || msg.register
+        ? await authDb.registerUser(username, password)
+        : await authDb.authenticateUser(username, password);
+
+    if (!res.ok) {
+      sendSecure(client, {
+        type: MESSAGE_TYPES.AUTH,
+        action: SERVER_ACTIONS.AUTH_FAILED,
+        message: res.error
+      });
+      return;
+    }
+
+    client.username = res.user.username;
+    debugClients('Authentifié (chiffré): %s', client.username);
+
+    const userList = getOnlineUsers();
+    broadcast(
+      {
+        ...messageBuilder.createNotification(
+          NOTIFICATION_EVENTS.USER_JOINED,
+          `${client.username} a rejoint le chat`,
+          userList
+        ),
+        action: SERVER_ACTIONS.NOTIFY_JOIN,
+        sender: client.username
+      },
+      client.id
+    );
+
+    sendSecure(client, {
+      type: MESSAGE_TYPES.AUTH,
+      action: SERVER_ACTIONS.AUTH_SUCCESS,
+      sender: client.username,
+      msg: `Authentification réussie. Bienvenue ${client.username}!`,
+      usersOnline: userList,
+      timestamp: new Date().toISOString()
     });
+  }
 
-    debugGroups(`Groupe créé: ${group} par ${sender}`);
-}
-
-function handleJoinGroup(client, message) {
-    const { group, sender } = message;
-    
-    if (!group) {
-        return sendToClient(client.socket, {
-            type: 'error',
-            message: 'Nom de groupe manquant'
-        });
-    }
-
-    const groupInfo = groups.get(group);
-    if (!groupInfo) {
-        return sendToClient(client.socket, {
-            type: 'error',
-            message: `Le groupe ${group} n'existe pas`
-        });
-    }
-
-    if (groupInfo.banned.has(sender)) {
-        return sendToClient(client.socket, {
-            type: 'error',
-            message: `Vous avez été banni du groupe ${group}`
-        });
-    }
-
-    if (groupInfo.members.has(sender)) {
-        return sendToClient(client.socket, {
-            type: 'error',
-            message: `Vous êtes déjà membre du groupe ${group}`
-        });
-    }
-
-    // Ajouter l'utilisateur au groupe
-    groupInfo.members.add(sender);
-
-    // Répondre au client
-    sendToClient(client.socket, {
-        type: 'group',
-        action: GROUP_ACTIONS.JOIN,
-        group: group,
-        message: `Vous avez rejoint le groupe ${group}`
-    });
-
-    // Notifier les autres membres du groupe
-    const notification = {
-        type: 'group',
-        action: 'notification',
-        group: group,
-        message: `${sender} a rejoint le groupe`,
-        timestamp: new Date().toISOString()
-    };
-
-    groupInfo.members.forEach(username => {
-        if (username !== sender) {
-            const memberClient = Array.from(clients.values())
-                .find(c => c.username === username);
-            if (memberClient) {
-                sendToClient(memberClient.socket, notification);
-            }
-        }
-    });
-
-    debugGroups(`${sender} a rejoint le groupe ${group}`);
-}
-
-function handleGroupBroadcast(client, message) {
-    const { group, sender, msg } = message;
-    
-    if (!group || !msg) {
-        return sendToClient(client.socket, {
-            type: 'error',
-            message: 'Nom de groupe et message requis'
-        });
-    }
-
-    const groupInfo = groups.get(group);
-    if (!groupInfo) {
-        return sendToClient(client.socket, {
-            type: 'error',
-            message: `Le groupe ${group} n'existe pas`
-        });
-    }
-
-    if (!groupInfo.members.has(sender)) {
-        return sendToClient(client.socket, {
-            type: 'error',
-            message: `Vous n'êtes pas membre du groupe ${group}`
-        });
-    }
-
-    // Préparer le message de diffusion
-    const broadcastMsg = {
-        type: 'group',
-        action: GROUP_ACTIONS.BROADCAST,
-        group: group,
-        sender: sender,
-        msg: msg,
-        timestamp: new Date().toISOString()
-    };
-
-    // Diffuser le message à tous les membres du groupe
-    let delivered = false;
-    groupInfo.members.forEach(username => {
-        const memberClient = Array.from(clients.values())
-            .find(c => c.username === username);
-        if (memberClient) {
-            sendToClient(memberClient.socket, broadcastMsg);
-            delivered = true;
-        }
-    });
-
-    // Ajouter le message à l'historique du groupe
-    groupInfo.history.push({
-        sender: sender,
-        content: msg,
-        timestamp: new Date().toISOString()
-    });
-
-    // Confirmation à l'expéditeur
-    if (delivered) {
-        sendToClient(client.socket, {
-            type: 'group',
-            action: GROUP_ACTIONS.BROADCAST,
-            group: group,
-            status: 'delivered'
-        });
-    }
-}
-
-const server = net.createServer((socket) => {
+  const server = net.createServer((socket) => {
     const clientId = `${socket.remoteAddress}:${socket.remotePort}`;
-    debug('Nouvelle connexion: %s', clientId);
-    
-    const client = { socket, username: null, id: clientId };
+    debug('Nouvelle connexion TCP: %s', clientId);
+
+    const client = { socket, id: clientId, username: null, aesKey: null, quitNotified: false };
     clients.set(clientId, client);
+    let buffer = '';
 
-    socket.on('data', (data) => {
-        try {
-            const messages = data.toString().split('\n').filter(Boolean);
-            messages.forEach(msgStr => {
-                try {
-                    const msg = JSON.parse(msgStr);
-                    debugMessages('Message reçu de %s: %o', clientId, msg);
-                    
-                    // Gestion des messages de groupe
-                    if (msg.type === 'group') {
-                        switch (msg.action) {
-                            case GROUP_ACTIONS.CREATE:
-                                handleCreateGroup(client, { ...msg, sender: client.username });
-                                return;
-                            case GROUP_ACTIONS.JOIN:
-                                handleJoinGroup(client, { ...msg, sender: client.username });
-                                return;
-                            case GROUP_ACTIONS.BROADCAST:
-                                handleGroupBroadcast(client, { ...msg, sender: client.username });
-                                return;
-                            default:
-                                sendToClient(socket, {
-                                    type: 'error',
-                                    message: 'Action de groupe non reconnue'
-                                });
-                                return;
-                        }
-                    }
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString();
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
 
-                    // Gestion des commandes
-                    if (msg.type === 'command') {
-                        commands.handleCommand(
-                            msg.content,
-                            socket,
-                            clients,
-                            client.username
-                        );
-                        return;
-                    }
+      lines
+        .filter((line) => line.trim() !== '')
+        .forEach(async (line) => {
+          try {
+            const raw = JSON.parse(line);
 
-                    if (!client.username && msg.action === CLIENT_ACTIONS.HELLO) {
-                        client.username = msg.username || `user_${clientId}`;
-                        debugClients('Nouvel utilisateur connecté: %s', client.username);
-                        
-                        // Notification de connexion
-                        const userList = Array.from(clients.values())
-                            .filter(c => c.username)
-                            .map(c => c.username);
-                        
-                        // Envoyer la notification à tous sauf au nouveau client
-                        const joinNotification = messageBuilder.createNotification(
-                            NOTIFICATION_EVENTS.USER_JOINED,
-                            `${client.username} a rejoint le chat`,
-                            userList
-                        );
-                        broadcast(joinNotification, clientId);
-                        
-                        // Envoyer un message de bienvenue au nouveau client
-                        const welcomeMsg = messageBuilder.createNotification(
-                            NOTIFICATION_EVENTS.WELCOME,
-                            `Bienvenue sur le chat, ${client.username}!`,
-                            userList
-                        );
-                        sendToClient(socket, welcomeMsg);
-                    } else if (client.username) {
-                        switch (msg.action) {
-                            case CLIENT_ACTIONS.BROADCAST:
-                                const broadcastMsg = messageBuilder.createChatMessage(
-                                    client.username,
-                                    msg.content
-                                );
-                                broadcast(broadcastMsg, clientId);
-                                break;
-                                
-                            case CLIENT_ACTIONS.SEND:
-                                if (msg.recipient && msg.content) {
-                                    const privateMsg = messageBuilder.createPrivateMessage(
-                                        client.username,
-                                        msg.recipient,
-                                        msg.content
-                                    );
-                                    sendPrivateMessage(client, msg.recipient, privateMsg);
-                                }
-                                break;
-                                
-                            case CLIENT_ACTIONS.LIST:
-                                sendClientList(client);
-                                break;
-                        }
-                    }
-                } catch (e) {
-                    debug('Erreur de parsing du message: %s', e.message);
+            // Étape 1 : Handshake ECDH en clair pour établir le secret partagé AES-256-CBC
+            if (!client.aesKey) {
+              if (raw.action === CRYPTO_ACTIONS.ECDH_CLIENT_PUB && raw.publicKey) {
+                const { ecdh, publicKeyHex } = createECDHKeyPair();
+                client.aesKey = deriveAesKey(ecdh, raw.publicKey);
+                writeLine(socket, {
+                  type: MESSAGE_TYPES.CRYPTO,
+                  action: CRYPTO_ACTIONS.ECDH_SERVER_PUB,
+                  publicKey: publicKeyHex
+                });
+                debug('Secret partagé ECDH établi pour %s', clientId);
+              } else {
+                writeLine(socket, messageBuilder.createError('Handshake ECDH requis avant toute communication'));
+              }
+              return;
+            }
+
+            // Étape 2 : Tout message après ECDH doit être chiffré en AES-256-CBC
+            let msg;
+            try {
+              msg = decryptJson(raw, client.aesKey);
+            } catch (decryptErr) {
+              sendSecure(client, messageBuilder.createError(`Échec déchiffrement: ${decryptErr.message}`));
+              return;
+            }
+
+            // Étape 3 : Authentification bcrypt + SQLite requise avant les commandes chat
+            if (!client.username) {
+              if (
+                msg.action === AUTH_ACTIONS.REGISTER ||
+                msg.action === AUTH_ACTIONS.LOGIN ||
+                msg.action === CLIENT_ACTIONS.HELLO
+              ) {
+                await handleAuth(client, msg);
+              } else {
+                sendSecure(client, messageBuilder.createError('Authentification requise (client-register / client-login)'));
+              }
+              return;
+            }
+
+            if (handleGroupAction(client, msg)) return;
+
+            switch (msg.action) {
+              case CLIENT_ACTIONS.BROADCAST: {
+                const text = msg.msg ?? msg.content ?? '';
+                broadcast(
+                  {
+                    ...messageBuilder.createChatMessage(client.username, text),
+                    action: SERVER_ACTIONS.BROADCAST
+                  },
+                  client.id
+                );
+                break;
+              }
+              case CLIENT_ACTIONS.SEND: {
+                const dest = msg.dest || msg.recipient;
+                const text = msg.msg ?? msg.content ?? '';
+                const target = findClientByUsername(dest);
+                if (target) {
+                  sendSecure(target, {
+                    ...messageBuilder.createPrivateMessage(client.username, dest, text),
+                    action: SERVER_ACTIONS.SEND
+                  });
+                } else {
+                  sendSecure(client, messageBuilder.createError(`Utilisateur "${dest}" non trouvé`, CLIENT_ACTIONS.SEND));
                 }
-            });
-        } catch (e) {
-            debug('Erreur de traitement: %s', e.message);
-        }
+                break;
+              }
+              case CLIENT_ACTIONS.LIST:
+              case CLIENT_ACTIONS.LIST_CLIENTS:
+                sendSecure(client, {
+                  ...messageBuilder.createUserList(getOnlineUsers()),
+                  action: SERVER_ACTIONS.LIST_CLIENTS
+                });
+                break;
+              case CLIENT_ACTIONS.QUIT:
+                sendSecure(client, {
+                  type: MESSAGE_TYPES.NOTIFICATION,
+                  action: SERVER_ACTIONS.QUIT,
+                  sender: client.username,
+                  message: `Au revoir ${client.username}!`,
+                  timestamp: new Date().toISOString()
+                });
+                socket.end();
+                break;
+              default:
+                sendSecure(client, messageBuilder.createError(`Action non reconnue: ${msg.action}`));
+            }
+          } catch (e) {
+            debug('Erreur traitement message: %s', e.message);
+            sendSecure(client, messageBuilder.createError('Message invalide'));
+          }
+        });
     });
 
     socket.on('close', () => {
-        if (client.username) {
-            debugClients('Déconnexion: %s', client.username);
-            
-            // Retirer le client des groupes
-            groups.forEach((groupData, groupName) => {
-                if (groupData.members.has(client.username)) {
-                    groupData.members.delete(client.username);
-                    
-                    // Si le propriétaire se déconnecte, supprimer le groupe
-                    if (groupData.owner === client.username) {
-                        groups.delete(groupName);
-                        debugGroups(`Groupe ${groupName} supprimé (propriétaire déconnecté)`);
-                    }
-                }
-            });
-            
-            // Notification de déconnexion
-            const userList = Array.from(clients.values())
-                .filter(c => c.username && c.id !== clientId)
-                .map(c => c.username);
-            
-            const leaveNotification = messageBuilder.createNotification(
-                NOTIFICATION_EVENTS.USER_LEFT,
-                `${client.username} a quitté le chat`,
-                userList
-            );
-            broadcast(leaveNotification, clientId);
-        }
-        clients.delete(clientId);
+      if (client.username && !client.quitNotified) {
+        client.quitNotified = true;
+        broadcast(
+          {
+            ...messageBuilder.createNotification(
+              NOTIFICATION_EVENTS.USER_LEFT,
+              `${client.username} a quitté le chat`,
+              getOnlineUsers(clientId)
+            ),
+            action: SERVER_ACTIONS.NOTIFY_LEAVE,
+            sender: client.username
+          },
+          clientId
+        );
+      }
+      clients.delete(clientId);
     });
 
-    socket.on('error', (error) => {
-        debug('Erreur de socket: %s', error.message);
-    });
-});
+    socket.on('error', (err) => debug('Erreur socket: %s', err.message));
+  });
 
-server.listen(PORT, HOST, () => {
-    console.log(`Serveur démarré sur ${HOST}:${PORT}`);
-    debug(`En attente de connexions sur ${HOST}:${PORT}`);
-    console.log('Utilisation : node server2.js [--host IP] [--port PORT]');
-    console.log(`  --host  Adresse IP d'écoute (défaut: ${HOST})`);
-    console.log(`  --port  Port d'écoute (défaut: ${PORT})`);
-});
+  server.clientsMap = clients;
+  server.authDb = authDb;
+  server.groupManager = groupManager;
+  return server;
+}
 
-// Gérer l'arrêt propre du serveur
-process.on('SIGINT', () => {
-    console.log('\nArrêt du serveur...');
-    
-    // Fermer toutes les connexions clients
-    clients.forEach(client => {
-        client.socket.end();
+if (require.main === module) {
+  createSecureChatServer()
+    .then((server) => {
+      server.listen(DEFAULT_PORT, DEFAULT_HOST, () => {
+        console.log(`Serveur TD5 (ECDH + AES-256-CBC + SQLite/bcrypt) sur ${DEFAULT_HOST}:${DEFAULT_PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Erreur démarrage serveur TD5:', err);
+      process.exit(1);
     });
-    
-    // Arrêter le serveur
-    server.close(() => {
-        console.log('Serveur arrêté');
-        process.exit(0);
-    });
-});
+}
 
-module.exports = {
-    server,
-    broadcast,
-    clients,
-    groups
-};
+module.exports = { createSecureChatServer };

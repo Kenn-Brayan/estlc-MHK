@@ -4,15 +4,19 @@
   "description": "Application de chat client-serveur",
   "main": "src/server/server2.js",
   "scripts": {
+    "start": "node src/server/server10.js",
+    "client": "node src/client/client13.js",
     "test": "mocha \"./src/test/**/*.test.js\""
   },
   "dependencies": {
+    "bcrypt": "^6.0.0",
     "blessed": "^0.1.81",
     "blessed-contrib": "^4.11.0",
     "chalk": "^4.1.2",
     "debug": "^4.4.3",
     "dotenv": "^16.6.1",
     "inquirer": "^8.2.4",
+    "sqlite3": "^6.0.1",
     "yargs": "^17.7.2"
   },
   "debug": {

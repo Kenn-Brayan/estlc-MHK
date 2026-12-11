@@ -1,76 +1,119 @@
 // src/shared/commands.js
-const { MESSAGE_TYPES } = require('./constants');
+const { CLIENT_ACTIONS, GROUP_ACTIONS } = require('./constants');
 
-module.exports = {
-    parseCommand: function(input) {
-        if (!input.startsWith('/')) return null;
-        
-        const parts = input.slice(1).split(' ');
-        const command = parts[0].toLowerCase();
-        const args = parts.slice(1);
+/**
+ * Parse une ligne saisie par l'utilisateur (TD3 + TD4) en payload JSON prêt à envoyer.
+ */
+function parseUserInput(rawInput, username) {
+  const input = rawInput.trim();
+  if (!input) return null;
 
-        return { command, args };
-    },
+  if (input === 'q' || input === 'q;') {
+    return { isQuit: true, payload: { sender: username, action: CLIENT_ACTIONS.QUIT } };
+  }
 
-    handleCommand: function(input, socket, clients, currentUser) {
-        const parsed = this.parseCommand(input);
-        if (!parsed) return false;
+  if (input === 'ls' || input === 'ls;' || input === '/users') {
+    return { payload: { sender: username, action: CLIENT_ACTIONS.LIST_CLIENTS } };
+  }
 
-        const { command, args } = parsed;
+  if (input === 'groups;' || input === 'groups') {
+    return { payload: { name: username, sender: username, action: GROUP_ACTIONS.GROUPS } };
+  }
 
-        switch (command) {
-            case 'users':
-                const userList = Array.from(clients.values())
-                    .filter(c => c.username)
-                    .map(c => c.username);
-                socket.write(JSON.stringify({
-                    type: MESSAGE_TYPES.USER_LIST,
-                    users: userList
-                }) + '\n');
-                return true;
+  if (input.startsWith('s;')) {
+    const parts = input.split(';');
+    const dest = (parts[1] || '').trim();
+    const msg = parts.slice(2).join(';').trim();
+    if (!dest || !msg) return { error: 'Syntaxe: s;destinataire;message' };
+    return { payload: { sender: username, dest, msg, action: CLIENT_ACTIONS.SEND } };
+  }
 
-            case 'msg':
-                if (args.length < 2) {
-                    socket.write(JSON.stringify({
-                        type: MESSAGE_TYPES.ERROR,
-                        message: 'Usage: /msg destinataire message'
-                    }) + '\n');
-                    return true;
-                }
-                const recipient = args[0];
-                const message = args.slice(1).join(' ');
-                
-                // Trouver le destinataire
-                const targetClient = Array.from(clients.values())
-                    .find(c => c.username === recipient);
-                
-                if (targetClient) {
-                    targetClient.socket.write(JSON.stringify({
-                        type: MESSAGE_TYPES.PRIVATE,
-                        from: currentUser,
-                        content: message,
-                        timestamp: new Date().toISOString()
-                    }) + '\n');
-                    
-                    // Confirmation à l'expéditeur
-                    socket.write(JSON.stringify({
-                        type: MESSAGE_TYPES.NOTIFICATION,
-                        message: `Message envoyé à ${recipient}`
-                    }) + '\n');
-                } else {
-                    socket.write(JSON.stringify({
-                        type: MESSAGE_TYPES.ERROR,
-                        message: `Utilisateur ${recipient} non trouvé ou non connecté`
-                    }) + '\n');
-                }
-                return true;
+  if (input.startsWith('b;')) {
+    const msg = input.slice(2).trim();
+    if (!msg) return { error: 'Syntaxe: b;message' };
+    return { payload: { sender: username, msg, action: CLIENT_ACTIONS.BROADCAST } };
+  }
 
-            default:
-                socket.write(JSON.stringify({
-                    type: MESSAGE_TYPES.ERROR,
-                    message: `Commande inconnue: ${command}`
-                }) + '\n');
-                return true;
-        }
-    }
-};
+  if (input.startsWith('cg;')) {
+    const group = input.slice(3).trim().replace(/;$/, '');
+    if (!group) return { error: 'Syntaxe: cg;nom_groupe' };
+    return { payload: { sender: username, group, action: GROUP_ACTIONS.CREATE } };
+  }
+
+  if (input.startsWith('j;')) {
+    const group = input.slice(2).trim().replace(/;$/, '');
+    if (!group) return { error: 'Syntaxe: j;nom_groupe' };
+    return { payload: { sender: username, group, action: GROUP_ACTIONS.JOIN } };
+  }
+
+  if (input.startsWith('bg;')) {
+    const parts = input.split(';');
+    const group = (parts[1] || '').trim();
+    const msg = parts.slice(2).join(';').trim();
+    if (!group || !msg) return { error: 'Syntaxe: bg;nom_groupe;message' };
+    return { payload: { sender: username, group, msg, action: GROUP_ACTIONS.BROADCAST } };
+  }
+
+  if (input.startsWith('members;')) {
+    const group = input.slice(8).trim().replace(/;$/, '');
+    if (!group) return { error: 'Syntaxe: members;nom_groupe' };
+    return { payload: { sender: username, group, action: GROUP_ACTIONS.MEMBERS } };
+  }
+
+  if (input.startsWith('messages;')) {
+    const group = input.slice(9).trim().replace(/;$/, '');
+    if (!group) return { error: 'Syntaxe: messages;nom_groupe' };
+    return { payload: { sender: username, group, action: GROUP_ACTIONS.MESSAGES } };
+  }
+
+  if (input.startsWith('leave;')) {
+    const group = input.slice(6).trim().replace(/;$/, '');
+    if (!group) return { error: 'Syntaxe: leave;nom_groupe' };
+    return { payload: { sender: username, group, action: GROUP_ACTIONS.LEAVE } };
+  }
+
+  if (input.startsWith('invite;')) {
+    const parts = input.split(';');
+    const group = (parts[1] || '').trim();
+    const dest = (parts[2] || '').trim();
+    if (!group || !dest) return { error: 'Syntaxe: invite;groupe;destinataire' };
+    return { payload: { sender: username, group, dest, action: GROUP_ACTIONS.INVITE } };
+  }
+
+  if (input.startsWith('kick;')) {
+    const parts = input.split(';');
+    const group = (parts[1] || '').trim();
+    const dest = (parts[2] || '').trim();
+    const reason = parts.slice(3).join(';').trim() || 'Aucune raison spécifiée';
+    if (!group || !dest) return { error: 'Syntaxe: kick;groupe;destinataire;raison' };
+    return { payload: { sender: username, group, dest, reason, action: GROUP_ACTIONS.KICK } };
+  }
+
+  if (input.startsWith('ban;')) {
+    const parts = input.split(';');
+    const group = (parts[1] || '').trim();
+    const dest = (parts[2] || '').trim();
+    const reason = parts.slice(3).join(';').trim() || 'Aucune raison spécifiée';
+    if (!group || !dest) return { error: 'Syntaxe: ban;groupe;destinataire;raison' };
+    return { payload: { sender: username, group, dest, reason, action: GROUP_ACTIONS.BAN } };
+  }
+
+  if (input.startsWith('unban;')) {
+    const parts = input.split(';');
+    const group = (parts[1] || '').trim();
+    const dest = (parts[2] || '').trim();
+    if (!group || !dest) return { error: 'Syntaxe: unban;groupe;destinataire' };
+    return { payload: { sender: username, group, dest, action: GROUP_ACTIONS.UNBAN } };
+  }
+
+  if (input.startsWith('states;')) {
+    const group = input.slice(7).trim().replace(/;$/, '');
+    if (!group) return { error: 'Syntaxe: states;nom_groupe' };
+    return { payload: { sender: username, group, action: GROUP_ACTIONS.STATES } };
+  }
+
+  // Par défaut, un texte libre est envoyé en broadcast
+  return { payload: { sender: username, msg: input, action: CLIENT_ACTIONS.BROADCAST } };
+}
+
+module.exports = { parseUserInput };

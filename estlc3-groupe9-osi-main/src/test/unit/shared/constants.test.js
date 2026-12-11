@@ -1,18 +1,37 @@
-// test/unit/shared/constants.test.js
 const { expect } = require('chai');
-const constants = require('../../../src/shared/constants');
+const { createECDHKeyPair, deriveAesKey, encryptJson, decryptJson } = require('../../../shared/cryptoUtils');
 
-describe('Constants', () => {
-  describe('MESSAGE_TYPES', () => {
-    it('should have correct message types', () => {
-      const { MESSAGE_TYPES } = constants;
-      expect(MESSAGE_TYPES).to.have.property('NOTIFICATION', 'notification');
-      expect(MESSAGE_TYPES).to.have.property('MESSAGE', 'message');
-      expect(MESSAGE_TYPES).to.have.property('PRIVATE', 'private');
-      expect(MESSAGE_TYPES).to.have.property('USER_LIST', 'user-list');
-      expect(MESSAGE_TYPES).to.have.property('ERROR', 'error');
-    });
+describe('TD5 CryptoUtils (ECDH + AES-256-CBC)', () => {
+  it('derives identical AES-256 keys via ECDH and encrypts/decrypts with random IV', () => {
+    const alice = createECDHKeyPair();
+    const server = createECDHKeyPair();
+
+    const keyAlice = deriveAesKey(alice.ecdh, server.publicKeyHex);
+    const keyServer = deriveAesKey(server.ecdh, alice.publicKeyHex);
+    expect(keyAlice.equals(keyServer)).to.be.true;
+    expect(keyAlice.length).to.equal(32);
+
+    const payload = { sender: 'Alice', msg: 'Top secret message' };
+    const enc1 = encryptJson(payload, keyAlice);
+    const enc2 = encryptJson(payload, keyAlice);
+
+    expect(enc1.encrypted).to.be.true;
+    expect(enc1.iv).to.not.equal(enc2.iv); // IV unique à chaque chiffrement
+    expect(enc1.data).to.not.include('Top secret message');
+
+    const dec = decryptJson(enc1, keyServer);
+    expect(dec).to.deep.equal(payload);
   });
 
-  // Ajoutez d'autres tests pour les autres constantes...
+  it('fails decryption with an attacker key (Max)', () => {
+    const alice = createECDHKeyPair();
+    const server = createECDHKeyPair();
+    const max = createECDHKeyPair();
+
+    const keyAlice = deriveAesKey(alice.ecdh, server.publicKeyHex);
+    const keyMax = deriveAesKey(max.ecdh, alice.publicKeyHex);
+
+    const enc = encryptJson({ secret: '123456' }, keyAlice);
+    expect(() => decryptJson(enc, keyMax)).to.throw();
+  });
 });

@@ -4,6 +4,8 @@
   "description": "Application de chat client-serveur",
   "main": "src/server/server2.js",
   "scripts": {
+    "start": "node src/server/server2.js",
+    "client": "node src/client/client9.js",
     "test": "mocha \"./src/test/**/*.test.js\""
   },
   "dependencies": {

@@ -1,265 +1,141 @@
+// src/client/client13.js
 const net = require('net');
-const { argv } = require('yargs');
-const debug = require('debug')('client');
-const { MESSAGE_TYPES, CLIENT_ACTIONS, GROUP_ACTIONS } = require('../shared/constants');
-const ChatUI = require('./gui');
+require('dotenv').config();
+const debug = require('debug')('app:client');
+const chalk = require('chalk');
+const readline = require('readline');
+const yargs = require('yargs/yargs');
+const { hideBin } = require('yargs/helpers');
 
-// Configuration
-const HOST = argv.host || '127.0.0.1';
-const PORT = argv.port || 8080;
-const USERNAME = argv.name || `user_${Math.floor(Math.random() * 1000)}`;
+const { MESSAGE_TYPES, CRYPTO_ACTIONS, AUTH_ACTIONS, CLIENT_ACTIONS, GROUP_ACTIONS, SERVER_ACTIONS } = require('../shared/constants');
+const { createECDHKeyPair, deriveAesKey, encryptJson, decryptJson } = require('../shared/cryptoUtils');
+const { parseUserInput } = require('../shared/commands');
 
-class ChatClient {
-    constructor() {
-        this.username = USERNAME;
-        this.groups = new Set();
-        this.authenticated = false;
-        this.initializeClient();
-        this.ui = new ChatUI(this);
+const argv = yargs(hideBin(process.argv))
+  .option('name', { alias: 'n', type: 'string', description: "Nom d'utilisateur" })
+  .option('password', { alias: 'w', type: 'string', description: 'Mot de passe' })
+  .option('register', { alias: 'r', type: 'boolean', default: false, description: 'Créer un compte' })
+  .option('host', { alias: 'h', type: 'string', default: process.env.HOST || '127.0.0.1' })
+  .option('port', { alias: 'p', type: 'number', default: Number(process.env.PORT) || 8080 })
+  .help()
+  .argv;
+
+function displayServerMessage(msg) {
+  const ts = new Date().toLocaleTimeString();
+  if (msg.type === MESSAGE_TYPES.ERROR || msg.status === 'error') {
+    console.error(chalk.red(`[${ts}] [ERREUR] ${msg.message || msg.msg}`));
+    return;
+  }
+  if (msg.type === MESSAGE_TYPES.AUTH) {
+    const color = msg.action === SERVER_ACTIONS.AUTH_SUCCESS ? chalk.green : chalk.red;
+    console.log(color(`[${ts}] [AUTH] ${msg.msg || msg.message}`));
+    return;
+  }
+  if (msg.type === MESSAGE_TYPES.GROUP) {
+    if (msg.action === GROUP_ACTIONS.BROADCAST && msg.sender && msg.msg) {
+      console.log(chalk.cyan(`[${ts}] [#${msg.group}] ${msg.sender}: ${msg.msg}`));
+    } else if (msg.members) {
+      console.log(chalk.green(`[${ts}] Membres #${msg.group}: ${msg.members.join(', ')}`));
+    } else if (msg.messages) {
+      msg.messages.forEach((m) => console.log(`  [${m.timestamp}] ${m.sender}: ${m.msg}`));
+    } else if (msg.groups) {
+      msg.groups.forEach((g) => console.log(`  - ${g.name} (owner: ${g.owner})`));
+    } else if (msg.states) {
+      msg.states.forEach((s) => console.log(`  [${s.timestamp}] ${s.event}: ${s.message}`));
+    } else if (msg.message) {
+      console.log(chalk.yellow(`[${ts}] [GROUPE] ${msg.message}`));
     }
-
-    initializeClient() {
-        this.client = net.createConnection({ host: HOST, port: PORT }, () => {
-            debug(`Connecté au serveur ${HOST}:${PORT}`);
-            this.sendHello();
-        });
-
-        this.client.on('data', (data) => {
-            const messages = data.toString().split('\n').filter(m => m.trim() !== '');
-            messages.forEach(message => {
-                try {
-                    const msg = JSON.parse(message);
-                    this.handleServerMessage(msg);
-                } catch (e) {
-                    console.error('Erreur de parsing du message:', e);
-                }
-            });
-        });
-
-        this.client.on('error', (err) => {
-            this.ui.addSystemMessage(`Erreur de connexion: ${err.message}`);
-        });
-
-        this.client.on('close', () => {
-            this.ui.addSystemMessage('Déconnecté du serveur');
-            process.exit();
-        });
-    }
-
-    sendHello() {
-        this.client.write(JSON.stringify({
-            action: CLIENT_ACTIONS.HELLO,
-            username: this.username,
-            timestamp: new Date().toISOString()
-        }) + '\n');
-    }
-
-    createGroup(groupName) {
-        if (!groupName || groupName.trim() === '') {
-            this.ui.addSystemMessage('Erreur: Le nom du groupe ne peut pas être vide');
-            return;
-        }
-        
-        const message = {
-            type: 'group',
-            action: GROUP_ACTIONS.CREATE,
-            group: groupName,
-            sender: this.username,
-            timestamp: new Date().toISOString()
-        };
-        
-        this.client.write(JSON.stringify(message) + '\n');
-        this.ui.addSystemMessage(`Création du groupe ${groupName} en cours...`);
-    }
-
-    joinGroup(groupName) {
-        if (!groupName || groupName.trim() === '') {
-            this.ui.addSystemMessage('Erreur: Le nom du groupe ne peut pas être vide');
-            return;
-        }
-        
-        const message = {
-            type: 'group',
-            action: GROUP_ACTIONS.JOIN,
-            group: groupName,
-            sender: this.username,
-            timestamp: new Date().toISOString()
-        };
-        
-        this.client.write(JSON.stringify(message) + '\n');
-        this.ui.addSystemMessage(`Tentative de rejoindre le groupe ${groupName}...`);
-    }
-
-    broadcastGroup(groupName, content) {
-        if (!groupName || !content) {
-            this.ui.addSystemMessage('Erreur: Nom du groupe et message requis');
-            return;
-        }
-
-        const message = {
-            type: 'group',
-            action: GROUP_ACTIONS.BROADCAST,
-            group: groupName,
-            sender: this.username,
-            msg: content,
-            timestamp: new Date().toISOString()
-        };
-
-        this.client.write(JSON.stringify(message) + '\n');
-    }
-
-    handleInput(input) {
-        if (!input || input.trim() === '') return;
-
-        const trimmedInput = input.trim();
-        const args = trimmedInput.split(';');
-        const command = args[0].toLowerCase();
-
-        // Commande de création de groupe
-        if (command === 'cg' && args[1]) {
-            const groupName = args[1].trim();
-            if (groupName) {
-                this.createGroup(groupName);
-                return;
-            }
-        }
-
-        // Commande pour rejoindre un groupe
-        if (command === 'j' && args[1]) {
-            const groupName = args[1].trim();
-            if (groupName) {
-                this.joinGroup(groupName);
-                return;
-            }
-        }
-
-        // Commande de diffusion de groupe
-        if (command === 'bg' && args[1] && args[2]) {
-            const groupName = args[1].trim();
-            const message = args.slice(2).join(';').trim();
-            if (groupName && message) {
-                this.broadcastGroup(groupName, message);
-                return;
-            }
-        }
-
-        // Commandes existantes
-        if (trimmedInput === 'q' || trimmedInput === 'q;') {
-            this.quit();
-            return;
-        }
-
-        // Commande pour lister les utilisateurs
-        if (trimmedInput === 'ls' || trimmedInput === '/users') {
-            this.client.write(JSON.stringify({
-                action: CLIENT_ACTIONS.LIST,
-                timestamp: new Date().toISOString()
-            }) + '\n');
-            return;
-        }
-
-        // Message normal
-        this.client.write(JSON.stringify({
-            action: CLIENT_ACTIONS.BROADCAST,
-            content: input,
-            sender: this.username,
-            timestamp: new Date().toISOString()
-        }) + '\n');
-    }
-
-    handleServerMessage(msg) {
-        // Mise à jour de l'état d'authentification
-        if (msg.type === MESSAGE_TYPES.NOTIFICATION && msg.event === 'welcome') {
-            this.authenticated = true;
-            this.ui.addSystemMessage(`Connecté en tant que ${this.username}`);
-        }
-
-        // Gestion des réponses de groupe
-        if (msg.type === 'group') {
-            switch (msg.action) {
-                case GROUP_ACTIONS.CREATE:
-                    if (msg.error) {
-                        this.ui.addSystemMessage(`Erreur: ${msg.message}`);
-                    } else {
-                        this.groups.add(msg.group);
-                        this.ui.addSystemMessage(`✅ ${msg.message}`);
-                        if (this.ui.updateGroupsList) {
-                            this.ui.updateGroupsList(Array.from(this.groups));
-                        }
-                    }
-                    return;
-
-                case GROUP_ACTIONS.JOIN:
-                    if (msg.error) {
-                        this.ui.addSystemMessage(`Erreur: ${msg.message}`);
-                    } else {
-                        this.groups.add(msg.group);
-                        this.ui.addSystemMessage(`✅ ${msg.message}`);
-                        if (this.ui.updateGroupsList) {
-                            this.ui.updateGroupsList(Array.from(this.groups));
-                        }
-                    }
-                    return;
-
-                case GROUP_ACTIONS.BROADCAST:
-                    if (msg.sender !== this.username) {
-                        this.ui.addMessage(`[Groupe ${msg.group}] ${msg.sender}`, msg.msg);
-                    }
-                    return;
-
-                case 'notification':
-                    this.ui.addSystemMessage(`[Groupe ${msg.group}] ${msg.message}`);
-                    return;
-            }
-        }
-
-        // Gestion des messages existants
-        switch (msg.type) {
-            case MESSAGE_TYPES.NOTIFICATION:
-                this.ui.addSystemMessage(msg.message);
-                if (msg.usersOnline) {
-                    this.ui.updateUserList(msg.usersOnline);
-                }
-                break;
-            case MESSAGE_TYPES.MESSAGE:
-                this.ui.addMessage(msg.sender, msg.content);
-                break;
-            case MESSAGE_TYPES.PRIVATE:
-                this.ui.addMessage(`[PRIVÉ] ${msg.from}`, msg.content);
-                break;
-            case MESSAGE_TYPES.USER_LIST:
-                this.ui.updateUserList(msg.users);
-                break;
-            case MESSAGE_TYPES.ERROR:
-                this.ui.addSystemMessage(`ERREUR: ${msg.message}`);
-                break;
-            default:
-                this.ui.addSystemMessage(`Message inconnu: ${JSON.stringify(msg)}`);
-        }
-    }
-
-    quit() {
-        this.client.write(JSON.stringify({
-            action: CLIENT_ACTIONS.QUIT,
-            timestamp: new Date().toISOString()
-        }) + '\n');
-        this.client.end();
-        if (this.ui.destroy) {
-            this.ui.destroy();
-        }
-        process.exit();
-    }
+    return;
+  }
+  switch (msg.type) {
+    case MESSAGE_TYPES.NOTIFICATION:
+      console.log(chalk.yellow(`[${ts}] [SYSTÈME] ${msg.message}`));
+      break;
+    case MESSAGE_TYPES.PRIVATE:
+      console.log(chalk.magenta(`[${ts}] [PRIVÉ] ${msg.from}: ${msg.content}`));
+      break;
+    case MESSAGE_TYPES.MESSAGE:
+      console.log(chalk.blue(`[${ts}] ${msg.sender}: ${msg.content}`));
+      break;
+    case MESSAGE_TYPES.USER_LIST:
+      console.log(chalk.green(`[${ts}] Connectés: ${(msg.users || []).join(', ')}`));
+      break;
+    default:
+      debug('Message:', msg);
+  }
 }
 
-// Démarrer le client
-try {
-    const client = new ChatClient();
-    
-    process.on('SIGINT', () => {
-        client.quit();
+if (require.main === module) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: '> ' });
+  const ask = (q) => new Promise((resolve) => rl.question(q, resolve));
+
+  (async () => {
+    const username = argv.name || (await ask('Nom utilisateur: ')).trim();
+    const password = argv.password || (await ask('Mot de passe: ')).trim();
+    const isRegister = argv.register || (await ask('Créer un nouveau compte ? (o/N): ')).trim().toLowerCase() === 'o';
+
+    const client = new net.Socket();
+    const { ecdh, publicKeyHex } = createECDHKeyPair();
+    let aesKey = null;
+    let authenticated = false;
+    let buffer = '';
+
+    function sendEncrypted(payload) {
+      client.write(JSON.stringify(encryptJson(payload, aesKey)) + '\n');
+    }
+
+    client.connect(argv.port, argv.host, () => {
+      console.log(chalk.gray('Établissement de la session chiffrée ECDH...'));
+      client.write(JSON.stringify({ action: CRYPTO_ACTIONS.ECDH_CLIENT_PUB, publicKey: publicKeyHex }) + '\n');
     });
 
-} catch (error) {
-    console.error('Erreur lors du démarrage du client:', error);
-    process.exit(1);
+    client.on('data', (chunk) => {
+      buffer += chunk.toString();
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+
+      lines.filter(Boolean).forEach((line) => {
+        const raw = JSON.parse(line);
+        if (!aesKey && raw.action === CRYPTO_ACTIONS.ECDH_SERVER_PUB) {
+          aesKey = deriveAesKey(ecdh, raw.publicKey);
+          console.log(chalk.green('Canal chiffré AES-256-CBC établi !'));
+          sendEncrypted({
+            action: isRegister ? AUTH_ACTIONS.REGISTER : AUTH_ACTIONS.LOGIN,
+            username,
+            password
+          });
+          return;
+        }
+
+        const msg = raw.encrypted ? decryptJson(raw, aesKey) : raw;
+        displayServerMessage(msg);
+        if (msg.action === SERVER_ACTIONS.AUTH_SUCCESS) {
+          authenticated = true;
+          rl.prompt();
+        } else if (msg.action === SERVER_ACTIONS.AUTH_FAILED) {
+          client.end();
+        } else if (authenticated) {
+          rl.prompt();
+        }
+      });
+    });
+
+    rl.on('line', (line) => {
+      if (!authenticated) return;
+      const parsed = parseUserInput(line, username);
+      if (!parsed) return rl.prompt();
+      if (parsed.error) {
+        console.error(chalk.red(parsed.error));
+        return rl.prompt();
+      }
+      sendEncrypted(parsed.payload);
+      if (parsed.isQuit) rl.close();
+      else rl.prompt();
+    });
+
+    client.on('close', () => {
+      console.log(chalk.yellow('\nDéconnecté.'));
+      process.exit(0);
+    });
+  })();
 }

@@ -1,6 +1,6 @@
 // test/unit/shared/constants.test.js
 const { expect } = require('chai');
-const constants = require('../../../src/shared/constants');
+const constants = require('../../../shared/constants');
 
 describe('Constants', () => {
   describe('MESSAGE_TYPES', () => {
@@ -14,5 +14,14 @@ describe('Constants', () => {
     });
   });
 
-  // Ajoutez d'autres tests pour les autres constantes...
+  describe('CLIENT_ACTIONS', () => {
+    it('should define all TD3 client actions', () => {
+      const { CLIENT_ACTIONS } = constants;
+      expect(CLIENT_ACTIONS).to.have.property('HELLO', 'client-hello');
+      expect(CLIENT_ACTIONS).to.have.property('BROADCAST', 'client-broadcast');
+      expect(CLIENT_ACTIONS).to.have.property('SEND', 'client-send');
+      expect(CLIENT_ACTIONS).to.have.property('LIST_CLIENTS', 'client-list-clients');
+      expect(CLIENT_ACTIONS).to.have.property('QUIT', 'client-quit');
+    });
+  });
 });
